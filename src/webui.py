@@ -1,9 +1,12 @@
 import json
 import os
+import re
 import shutil
+import tempfile
 import urllib.request
 import zipfile
 from argparse import ArgumentParser
+from urllib.parse import urlparse
 
 import gradio as gr
 
@@ -17,7 +20,9 @@ output_dir = os.path.join(BASE_DIR, 'song_output')
 
 
 def get_current_models(models_dir):
-    models_list = os.listdir(models_dir)
+    if not os.path.isdir(models_dir):
+        os.makedirs(models_dir, exist_ok=True)
+    models_list = sorted(item for item in os.listdir(models_dir) if os.path.isdir(os.path.join(models_dir, item)))
     items_to_remove = ['hubert_base.pt', 'MODELS.txt', 'public_models.json', 'rmvpe.pt']
     return [item for item in models_list if item not in items_to_remove]
 
@@ -39,10 +44,21 @@ def load_public_models():
 
 
 def extract_zip(extraction_folder, zip_name):
-    os.makedirs(extraction_folder)
-    with zipfile.ZipFile(zip_name, 'r') as zip_ref:
-        zip_ref.extractall(extraction_folder)
-    os.remove(zip_name)
+    os.makedirs(extraction_folder, exist_ok=False)
+    destination = os.path.realpath(extraction_folder)
+    try:
+        with zipfile.ZipFile(zip_name, 'r') as zip_ref:
+            for member in zip_ref.infolist():
+                target = os.path.realpath(os.path.join(destination, member.filename))
+                if os.path.commonpath([destination, target]) != destination:
+                    raise ValueError('The model archive contains an unsafe path.')
+            zip_ref.extractall(destination)
+    except Exception:
+        shutil.rmtree(destination, ignore_errors=True)
+        raise
+    finally:
+        if os.path.isfile(zip_name):
+            os.remove(zip_name)
 
     index_filepath, model_filepath = None, None
     for root, dirs, files in os.walk(extraction_folder):
@@ -54,7 +70,8 @@ def extract_zip(extraction_folder, zip_name):
                 model_filepath = os.path.join(root, name)
 
     if not model_filepath:
-        raise gr.Error(f'No .pth model file was found in the extracted zip. Please check {extraction_folder}.')
+        shutil.rmtree(extraction_folder, ignore_errors=True)
+        raise gr.Error('No usable .pth voice model was found in the ZIP archive.')
 
     # move model and index file to extraction folder
     os.rename(model_filepath, os.path.join(extraction_folder, os.path.basename(model_filepath)))
@@ -68,20 +85,33 @@ def extract_zip(extraction_folder, zip_name):
 
 
 def download_online_model(url, dir_name, progress=gr.Progress()):
+    dir_name = (dir_name or '').strip()
+    if not re.fullmatch(r'[\w .()-]{1,80}', dir_name, flags=re.UNICODE) or dir_name in {'.', '..'}:
+        raise gr.Error('Model name may contain letters, numbers, spaces, dots, parentheses, and hyphens.')
+    parsed = urlparse((url or '').strip())
+    if parsed.scheme not in {'http', 'https'} or not parsed.netloc:
+        raise gr.Error('Enter a valid HTTP or HTTPS model archive URL.')
     try:
         progress(0, desc=f'[~] Downloading voice model with name {dir_name}...')
-        zip_name = url.split('/')[-1]
-        extraction_folder = os.path.join(rvc_models_dir, dir_name)
+        extraction_folder = os.path.realpath(os.path.join(rvc_models_dir, dir_name))
         if os.path.exists(extraction_folder):
             raise gr.Error(f'Voice model directory {dir_name} already exists! Choose a different name for your voice model.')
 
-        if 'pixeldrain.com' in url:
-            url = f'https://pixeldrain.com/api/file/{zip_name}'
+        if 'pixeldrain.com' in parsed.netloc:
+            file_id = parsed.path.rstrip('/').split('/')[-1]
+            if not file_id:
+                raise gr.Error('The Pixeldrain URL does not contain a file ID.')
+            url = f'https://pixeldrain.com/api/file/{file_id}'
 
-        urllib.request.urlretrieve(url, zip_name)
-
-        progress(0.5, desc='[~] Extracting zip...')
-        extract_zip(extraction_folder, zip_name)
+        fd, zip_name = tempfile.mkstemp(prefix='rvc-model-', suffix='.zip', dir=rvc_models_dir)
+        os.close(fd)
+        try:
+            urllib.request.urlretrieve(url, zip_name)
+            progress(0.5, desc='[~] Extracting zip...')
+            extract_zip(extraction_folder, zip_name)
+        finally:
+            if os.path.isfile(zip_name):
+                os.remove(zip_name)
         return f'[+] {dir_name} Model successfully downloaded!'
 
     except Exception as e:
@@ -89,12 +119,17 @@ def download_online_model(url, dir_name, progress=gr.Progress()):
 
 
 def upload_local_model(zip_path, dir_name, progress=gr.Progress()):
+    dir_name = (dir_name or '').strip()
+    if not re.fullmatch(r'[\w .()-]{1,80}', dir_name, flags=re.UNICODE) or dir_name in {'.', '..'}:
+        raise gr.Error('Model name may contain letters, numbers, spaces, dots, parentheses, and hyphens.')
     try:
         extraction_folder = os.path.join(rvc_models_dir, dir_name)
         if os.path.exists(extraction_folder):
             raise gr.Error(f'Voice model directory {dir_name} already exists! Choose a different name for your voice model.')
 
-        zip_name = zip_path.name
+        if not zip_path:
+            raise gr.Error('Choose a ZIP file first.')
+        zip_name = getattr(zip_path, 'name', zip_path)
         progress(0.5, desc='[~] Extracting zip...')
         extract_zip(extraction_folder, zip_name)
         return f'[+] {dir_name} Model successfully uploaded!'

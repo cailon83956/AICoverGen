@@ -3,14 +3,11 @@ import gc
 import hashlib
 import json
 import os
-import shlex
 import subprocess
 from contextlib import suppress
 from urllib.parse import urlparse, parse_qs
 
 import gradio as gr
-import librosa
-import numpy as np
 import soundfile as sf
 import sox
 import yt_dlp
@@ -36,44 +33,43 @@ def get_youtube_video_id(url, ignore_playlist=True):
     http://www.youtube.com/embed/SA2iWivDJiE
     http://www.youtube.com/v/SA2iWivDJiE?version=3&amp;hl=en_US
     """
-    query = urlparse(url)
-    if query.hostname == 'youtu.be':
-        if query.path[1:] == 'watch':
-            return query.query[2:]
-        return query.path[1:]
+    query = urlparse(url.strip())
+    host = (query.hostname or '').lower().removeprefix('www.')
+    if host == 'youtu.be':
+        return query.path.strip('/').split('/')[0] or None
 
-    if query.hostname in {'www.youtube.com', 'youtube.com', 'music.youtube.com'}:
+    if host in {'youtube.com', 'm.youtube.com', 'music.youtube.com'}:
         if not ignore_playlist:
             # use case: get playlist id not current video in playlist
             with suppress(KeyError):
                 return parse_qs(query.query)['list'][0]
         if query.path == '/watch':
-            return parse_qs(query.query)['v'][0]
-        if query.path[:7] == '/watch/':
-            return query.path.split('/')[1]
-        if query.path[:7] == '/embed/':
-            return query.path.split('/')[2]
-        if query.path[:3] == '/v/':
-            return query.path.split('/')[2]
+            return parse_qs(query.query).get('v', [None])[0]
+        parts = [part for part in query.path.split('/') if part]
+        if len(parts) >= 2 and parts[0] in {'embed', 'v', 'shorts', 'live'}:
+            return parts[1]
 
     # returns None for invalid YouTube url
     return None
 
 
-def yt_download(link):
+def yt_download(link, download_dir):
+    os.makedirs(download_dir, exist_ok=True)
     ydl_opts = {
-        'format': 'bestaudio',
-        'outtmpl': '%(title)s',
-        'nocheckcertificate': True,
-        'ignoreerrors': True,
+        'format': 'bestaudio/best',
+        'outtmpl': os.path.join(download_dir, '%(id)s.%(ext)s'),
         'no_warnings': True,
         'quiet': True,
-        'extractaudio': True,
+        'noplaylist': True,
         'postprocessors': [{'key': 'FFmpegExtractAudio', 'preferredcodec': 'mp3'}],
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         result = ydl.extract_info(link, download=True)
-        download_path = ydl.prepare_filename(result, outtmpl='%(title)s.mp3')
+        if not result:
+            raise ValueError('YouTube did not return audio for this link.')
+        download_path = os.path.join(download_dir, f"{result['id']}.mp3")
+        if not os.path.isfile(download_path):
+            raise FileNotFoundError('yt-dlp finished without producing the expected MP3 file.')
 
     return download_path
 
@@ -87,7 +83,11 @@ def raise_exception(error_msg, is_webui):
 
 def get_rvc_model(voice_model, is_webui):
     rvc_model_filename, rvc_index_filename = None, None
-    model_dir = os.path.join(rvc_models_dir, voice_model)
+    model_dir = os.path.realpath(os.path.join(rvc_models_dir, voice_model))
+    if os.path.commonpath([os.path.realpath(rvc_models_dir), model_dir]) != os.path.realpath(rvc_models_dir):
+        raise_exception('Invalid voice model name.', is_webui)
+    if not os.path.isdir(model_dir):
+        raise_exception(f'Voice model folder does not exist: {model_dir}', is_webui)
     for file in os.listdir(model_dir):
         ext = os.path.splitext(file)[1]
         if ext == '.pth':
@@ -123,16 +123,21 @@ def get_audio_paths(song_dir):
 
 
 def convert_to_stereo(audio_path):
-    wave, sr = librosa.load(audio_path, mono=False, sr=44100)
-
-    # check if mono
-    if type(wave[0]) != np.ndarray:
-        stereo_path = f'{os.path.splitext(audio_path)[0]}_stereo.wav'
-        command = shlex.split(f'ffmpeg -y -loglevel error -i "{audio_path}" -ac 2 -f wav "{stereo_path}"')
-        subprocess.run(command)
-        return stereo_path
-    else:
-        return audio_path
+    # libsndfile does not decode every container accepted by FFmpeg (notably
+    # MP4), so inspect WAV directly and normalize everything else with FFmpeg.
+    if os.path.splitext(audio_path)[1].lower() == '.wav':
+        try:
+            info = sf.info(audio_path)
+            if info.channels >= 2 and info.samplerate == 44100:
+                return audio_path
+        except RuntimeError:
+            pass
+    stereo_path = f'{os.path.splitext(audio_path)[0]}_stereo.wav'
+    subprocess.run(
+        ['ffmpeg', '-y', '-v', 'error', '-i', audio_path, '-vn', '-ac', '2', '-ar', '44100', stereo_path],
+        check=True,
+    )
+    return stereo_path
 
 
 def pitch_shift(audio_path, pitch_change):
@@ -167,8 +172,8 @@ def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type,
     keep_orig = False
     if input_type == 'yt':
         display_progress('[~] Downloading song...', 0, is_webui, progress)
-        song_link = song_input.split('&')[0]
-        orig_song_path = yt_download(song_link)
+        song_output_dir = os.path.join(output_dir, song_id)
+        orig_song_path = yt_download(song_input, song_output_dir)
     elif input_type == 'local':
         orig_song_path = song_input
         keep_orig = True
@@ -176,6 +181,7 @@ def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type,
         orig_song_path = None
 
     song_output_dir = os.path.join(output_dir, song_id)
+    os.makedirs(song_output_dir, exist_ok=True)
     orig_song_path = convert_to_stereo(orig_song_path)
 
     display_progress('[~] Separating Vocals from Instrumental...', 0.1, is_webui, progress)
@@ -192,8 +198,11 @@ def preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type,
 
 def voice_change(voice_model, vocals_path, output_path, pitch_change, f0_method, index_rate, filter_radius, rms_mix_rate, protect, crepe_hop_length, is_webui):
     rvc_model_path, rvc_index_path = get_rvc_model(voice_model, is_webui)
-    device = 'cuda:0'
-    config = Config(device, True)
+    import torch
+    device = 'cuda:0' if torch.cuda.is_available() else 'cpu'
+    config = Config(device, device.startswith('cuda'))
+    device = config.device
+    os.makedirs(os.path.dirname(output_path), exist_ok=True)
     hubert_model = load_hubert(device, config.is_half, os.path.join(rvc_models_dir, 'hubert_base.pt'))
     cpt, version, net_g, tgt_sr, vc = get_vc(device, config.is_half, config, rvc_model_path)
 
@@ -241,14 +250,36 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files,
     try:
         if not song_input or not voice_model:
             raise_exception('Ensure that the song input field and voice model field is filled.', is_webui)
+        if voice_model != os.path.basename(voice_model) or voice_model in {'.', '..'}:
+            raise_exception('Invalid voice model selection.', is_webui)
+        model_dir = os.path.realpath(os.path.join(rvc_models_dir, voice_model))
+        if os.path.commonpath([os.path.realpath(rvc_models_dir), model_dir]) != os.path.realpath(rvc_models_dir):
+            raise_exception('Invalid voice model selection.', is_webui)
+        if not os.path.isdir(model_dir):
+            raise_exception(f'Voice model folder does not exist: {voice_model}', is_webui)
+        if output_format not in {'mp3', 'wav'}:
+            raise_exception('Output format must be mp3 or wav.', is_webui)
+        for name, value in (
+            ('index rate', index_rate), ('RMS mix rate', rms_mix_rate), ('protect', protect),
+            ('reverb size', reverb_rm_size), ('reverb wetness', reverb_wet),
+            ('reverb dryness', reverb_dry), ('reverb damping', reverb_damping),
+        ):
+            if not 0 <= float(value) <= 1:
+                raise_exception(f'{name} must be between 0 and 1.', is_webui)
+        if not 0 <= int(filter_radius) <= 7:
+            raise_exception('Filter radius must be between 0 and 7.', is_webui)
+        if f0_method not in {'rmvpe', 'mangio-crepe'}:
+            raise_exception('Pitch detection must be rmvpe or mangio-crepe.', is_webui)
 
         display_progress('[~] Starting AI Cover Generation Pipeline...', 0, is_webui, progress)
 
         with open(os.path.join(mdxnet_models_dir, 'model_data.json')) as infile:
             mdx_model_params = json.load(infile)
 
-        # if youtube url
-        if urlparse(song_input).scheme == 'https':
+        # URL input (YouTube only) or an existing local audio file.
+        song_input = str(song_input).strip()
+        parsed_input = urlparse(song_input)
+        if parsed_input.scheme in {'http', 'https'}:
             input_type = 'yt'
             song_id = get_youtube_video_id(song_input)
             if song_id is None:
@@ -258,8 +289,8 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files,
         # local audio file
         else:
             input_type = 'local'
-            song_input = song_input.strip('\"')
-            if os.path.exists(song_input):
+            song_input = song_input.strip('\"').strip("'")
+            if os.path.isfile(song_input):
                 song_id = get_hash(song_input)
             else:
                 error_msg = f'{song_input} does not exist.'
@@ -269,7 +300,7 @@ def song_cover_pipeline(song_input, voice_model, pitch_change, keep_files,
         song_dir = os.path.join(output_dir, song_id)
 
         if not os.path.exists(song_dir):
-            os.makedirs(song_dir)
+            os.makedirs(song_dir, exist_ok=True)
             orig_song_path, vocals_path, instrumentals_path, main_vocals_path, backup_vocals_path, main_vocals_dereverb_path = preprocess_song(song_input, mdx_model_params, song_id, is_webui, input_type, progress)
 
         else:
